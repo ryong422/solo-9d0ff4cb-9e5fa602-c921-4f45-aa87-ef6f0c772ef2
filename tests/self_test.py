@@ -15,6 +15,11 @@
   11. /docs 可打开
   12. 排空等待超时 -> 202，在途数准确
   13. 上游挂起 -> 网关请求超时 504，不虚报成功、在途归零
+  14. 多并发在途请求排空
+  15. 未知节点 -> 404
+  16. 真实交错：故障前发起、故障后返回的 200 探测不能推翻故障
+  17. 真实交错：同节点多轮探测乱序，旧成功结论不能覆盖新失败结论
+  18. 排空节点始终不接新流，健康节点照常接流，状态 API 与选路一致
 """
 from __future__ import annotations
 
@@ -120,6 +125,23 @@ def set_mode(port: int, mode: str) -> None:
     assert status == 200, body
 
 
+def set_probe_delay(port: int, seconds: float) -> None:
+    status, _, body = http(
+        "POST", f"http://127.0.0.1:{port}/control/probe_delay?seconds={seconds}"
+    )
+    assert status == 200, body
+
+
+def wait_until(pred, timeout: float, interval: float = 0.1):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = pred()
+        if value:
+            return value
+        time.sleep(interval)
+    return pred()
+
+
 def main() -> int:
     procs = []
     try:
@@ -133,7 +155,8 @@ def main() -> int:
         gw_env = {
             "UPSTREAMS": f"node1=http://127.0.0.1:{U1_PORT},node2=http://127.0.0.1:{U2_PORT}",
             "PROBE_INTERVAL": "1",
-            "PROBE_TIMEOUT": "1",
+            # 探测超时设得较长：默认 1s 会把构造交错的「慢探测」提前判超时
+            "PROBE_TIMEOUT": "4",
             "REQUEST_TIMEOUT": "15",
             "DRAIN_DEFAULT_TIMEOUT": "10",
         }
@@ -414,6 +437,147 @@ def main() -> int:
         check("排空未知节点返回 404", status == 404, body)
         status, _, body = http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/ghost/resume")
         check("恢复未知节点返回 404", status == 404, body)
+
+        # 16. 真实网络交错 A：故障前发起的成功探测，故障后才返回
+        print("== 16. 故障前发起、故障后返回的成功探测不能推翻故障 ==")
+        # 清场：两节点恢复健康并解除排空，只留 node1 可接流以便精确控制
+        set_mode(U1_PORT, "healthy")
+        set_probe_delay(U1_PORT, 0)
+        set_mode(U2_PORT, "healthy")
+        set_probe_delay(U2_PORT, 0)
+        http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node1/resume")
+        http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node2/drain?timeout=5")
+        wait_until(lambda: node_status("node1")["eligible"], 6)
+        check("前置条件：node1 可接流", node_status("node1")["eligible"] is True)
+        rounds_before = node_status("node1")["probes_started"]
+
+        # 1) 在节点 healthy 时让探测变慢，等一轮「200 但未返回」的探测在途
+        set_probe_delay(U1_PORT, 3)
+        wait_until(lambda: node_status("node1")["probes_started"] > rounds_before, 3)
+        check("慢探测已在途", node_status("node1")["probes_started"] > rounds_before)
+        # 2) 探测还挂在路上时上游进入故障；由真实业务请求（500）先发现故障。
+        #    probe_delay 只作用于健康端点，业务请求不受影响，因此能稳定复现
+        #    「请求失败摘除节点 -> 旧探测随后才返回 200」的真实顺序。
+        set_mode(U1_PORT, "error")
+        status, body = jget(f"http://127.0.0.1:{GW_PORT}/proxy/flaky")
+        check("故障请求如实返回 500（不虚报成功）",
+              status == 500, f"status={status} body={body}")
+        st = node_status("node1")
+        check("请求失败后 node1 立即降级", st["healthy"] is False, str(st))
+        check("降级原因可解释", st["health_reason"].startswith("请求失败"), st["health_reason"])
+
+        # 3) 等那条故障前发起的慢探测返回 200；它必须被丢弃
+        wait_until(lambda: node_status("node1")["probes_discarded"] >= 1, 6)
+        st = node_status("node1")
+        check("旧的成功探测被丢弃", st["probes_discarded"] >= 1, str(st))
+        check("节点仍不健康", st["healthy"] is False, str(st))
+        check("节点仍不可接流", st["eligible"] is False, str(st))
+        check("丢弃结局清晰可查",
+              st["last_discarded_detail"] and "epoch" in st["last_discarded_detail"],
+              str(st.get("last_discarded_detail")))
+        status, _ = jget(f"http://127.0.0.1:{GW_PORT}/proxy/echo")
+        check("旧探测返回后流量仍不进入故障节点 (503)", status == 503, str(status))
+
+        # 4) 澄清旧探测的干扰后再让上游修好：故障后新发起的探测可恢复接流
+        set_probe_delay(U1_PORT, 0)
+        set_mode(U1_PORT, "healthy")
+        wait_until(lambda: node_status("node1")["eligible"], 8)
+        st = node_status("node1")
+        check("故障后新探测成功 -> 节点恢复接流", st["eligible"] is True, str(st))
+        st2 = node_status("node1")
+        check("恢复来自故障之后采纳的探测",
+              st2["last_probe_ok"] is True
+              and st2["last_applied_probe_round"] > 0
+              and st2["last_attempt_applied"] is True, str(st2))
+        status, body = jget(f"http://127.0.0.1:{GW_PORT}/proxy/echo")
+        check("流量重新进入 node1", status == 200 and body["node"] == "node1")
+
+        # 17. 真实网络交错 B：同节点多轮探测乱序返回，旧结论不得覆盖新结论
+        print("== 17. 同节点多轮探测乱序：旧成功结论不能覆盖新失败结论 ==")
+        set_probe_delay(U1_PORT, 0)
+        rounds_before = node_status("node1")["probes_started"]
+        discarded_before = node_status("node1")["probes_discarded"]
+        # 让下一轮探测变慢（进入时 healthy -> 将会 200，但 3s 后才返回）；
+        # PROBE_TIMEOUT=4s，确保它不会先被判超时
+        set_probe_delay(U1_PORT, 3)
+        wait_until(lambda: node_status("node1")["probes_started"] > rounds_before, 3)
+        slow_round = node_status("node1")["probe_round"]
+        check("慢轮探测已在途", node_status("node1")["probes_started"] > rounds_before)
+        # 慢轮仍挂在路上时上游故障；手动探测是更新的一轮，会先返回失败结论
+        set_mode(U1_PORT, "error")
+        set_probe_delay(U1_PORT, 0)
+        status2, _, probe_raw = http(
+            "POST", f"http://127.0.0.1:{GW_PORT}/admin/probe", timeout=10
+        )
+        probe_body = json.loads(probe_raw)
+        check("手动探测返回逐节点结论",
+              status2 == 200 and "probes" in probe_body, str(probe_body)[:300])
+        pnode = next(p for p in probe_body["probes"] if p["node"] == "node1")
+        check("手动探测本次发现故障", pnode["ok"] is False, str(pnode))
+        applied_round = node_status("node1")["last_applied_probe_round"]
+        # 等那条更早发起、更晚返回的 200 慢探测落地：它必须因轮次过旧被丢弃
+        wait_until(
+            lambda: node_status("node1")["probes_discarded"] > discarded_before
+            and "旧轮次探测晚到" in node_status("node1")["last_discarded_detail"],
+            8,
+        )
+        st = node_status("node1")
+        check("晚到的旧成功探测被丢弃",
+              st["probes_discarded"] > discarded_before
+              and "旧轮次探测晚到" in st["last_discarded_detail"],
+              str(st["last_discarded_detail"]))
+        check("旧结论未覆盖新结论（仍不健康）", st["healthy"] is False, str(st))
+        check("已采纳轮次只增不减",
+              st["last_applied_probe_round"] >= applied_round > slow_round, str(st))
+        check("状态 API 与实际选路一致：eligible=False",
+              st["eligible"] is False
+              and "node1" not in jget(f"http://127.0.0.1:{GW_PORT}/admin/status")[1]["eligible_nodes"],
+              str(st))
+        status, _ = jget(f"http://127.0.0.1:{GW_PORT}/proxy/echo")
+        check("乱序探测后选路仍避开故障节点 (503)", status == 503, str(status))
+
+        # 18. 排空节点永不接新请求；其他健康节点照常接流；状态 API 一致
+        print("== 18. 排空节点不接新流，健康节点照常接流 ==")
+        set_probe_delay(U1_PORT, 0)
+        set_mode(U1_PORT, "healthy")
+        set_mode(U2_PORT, "healthy")
+        # node2 解除排空并恢复健康（node1 已在场景 17 末尾恢复），随后再次排空 node2
+        http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node2/resume")
+        wait_until(lambda: node_status("node2")["eligible"], 6)
+        check("node2 恢复可接流", node_status("node2")["eligible"] is True)
+        wait_until(lambda: node_status("node1")["eligible"], 6)
+        check("前置条件：node1 健康可接流", node_status("node1")["eligible"] is True)
+        status, _, body = http(
+            "POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node2/drain?timeout=5"
+        )
+        check("node2 排空完成", status == 200, body)
+        seen = set()
+        for _ in range(6):
+            status, payload = jget(f"http://127.0.0.1:{GW_PORT}/proxy/echo")
+            assert status == 200, payload
+            seen.add(payload["node"])
+        check("排空节点始终不接新请求", "node2" not in seen, str(seen))
+        check("健康未排空节点照常接流", seen == {"node1"}, str(seen))
+        _, status_body = jget(f"http://127.0.0.1:{GW_PORT}/admin/status")
+        snap = {n["name"]: n for n in status_body["nodes"]}
+        check("状态 API eligible 与实际选路一致",
+              status_body["eligible_nodes"] == ["node1"]
+              and snap["node1"]["eligible"] is True
+              and snap["node2"]["eligible"] is False
+              and snap["node2"]["draining"] is True,
+              str(status_body))
+        check("被排空节点在途为 0 且健康状态未被构建动作污染",
+              snap["node2"]["inflight"] == 0, str(snap["node2"]))
+        # 探测成功仍不解除排空（多轮后复查）
+        time.sleep(2.2)
+        snap = {n["name"]: n for n in jget(f"http://127.0.0.1:{GW_PORT}/admin/status")[1]["nodes"]}
+        check("多轮探测成功后排空依旧保持",
+              snap["node2"]["draining"] is True
+              and snap["node2"]["healthy"] is True
+              and snap["node2"]["eligible"] is False,
+              str(snap["node2"]))
+        status, payload = jget(f"http://127.0.0.1:{GW_PORT}/proxy/echo")
+        check("排空节点即使探测健康也不接流", status == 200 and payload["node"] == "node1")
 
         print(f"\n==== 结果: {passed} passed, {failed} failed ====")
         return 1 if failed else 0

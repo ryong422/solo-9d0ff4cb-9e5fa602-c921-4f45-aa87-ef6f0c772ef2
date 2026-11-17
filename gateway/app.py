@@ -3,6 +3,8 @@
 职责：
   * 仅转发 GET 请求到上游，按轮询（round-robin）选择「健康且未排空」的节点；
   * 周期性主动探测上游，探测结论只影响健康标志，绝不改动人工排空标志；
+  * 健康状态按因果顺序收敛：故障前发起、故障后才返回的旧探测不能推翻故障；
+    同节点多轮探测乱序返回时，旧轮次结论不能覆盖新轮次结论；
   * 提供排空 / 恢复 / 状态管理 API；所有节点都不可接流时返回 503；
   * 排空期间新请求不再进入该节点，已在途的请求继续等待原响应返回；
   * 排空 API 阻塞到在途请求全部结束后才报告 drained=true；
@@ -68,7 +70,7 @@ def _parse_upstreams(raw: str) -> list[tuple[str, str]]:
 class NodeState:
     name: str
     base_url: str
-    # 健康标志：只由探测任务（以及请求失败时的降级）写入
+    # 健康标志：只由「被采纳的探测结论」和请求失败降级写入
     healthy: bool = False
     # 排空标志：只由人工 drain/resume 写入，探测永不触碰
     draining: bool = False
@@ -76,9 +78,38 @@ class NodeState:
     rr_hits: int = 0
     success_count: int = 0
     failure_count: int = 0
+
+    # ---- 健康状态的因果顺序控制 ----
+    # health_epoch：每次「权威健康事件」递增（请求失败降级、resume 重置）。
+    # 探测在发起时记录 epoch；完成时 epoch 已变，说明探测发起后发现了更新的
+    # 故障/重置，旧探测结论必须丢弃，绝不允许它把节点重新置为健康。
+    health_epoch: int = 0
+    # probe_round：同节点每发起一轮探测就分配一个严格递增的序号。
+    # 只有轮次大于「已采纳轮次」的结论才能落地，防止多轮探测乱序返回时
+    # 早发起的旧结论覆盖后发起的新结论。
+    probe_round: int = 0
+    last_applied_probe_round: int = 0
+
+    # 最近一次「已采纳」的探测结论（真正驱动 healthy 的结论）
     last_probe_at: Optional[float] = None
     last_probe_ok: Optional[bool] = None
     last_probe_detail: str = "尚未探测"
+    # 最近一次完成的探测尝试（无论是否被采纳），用于排障
+    last_attempt_at: Optional[float] = None
+    last_attempt_ok: Optional[bool] = None
+    last_attempt_detail: str = "尚未探测"
+    last_attempt_round: int = 0
+    last_attempt_applied: Optional[bool] = None
+    probes_started: int = 0
+    probes_applied: int = 0
+    probes_discarded: int = 0
+    last_discarded_at: Optional[float] = None
+    last_discarded_detail: str = ""
+
+    # 最近一次权威健康事件，便于状态 API 解释「为什么当前不接流」
+    health_reason: str = "等待首次探测"
+    last_failure_at: Optional[float] = None
+    last_failure_detail: str = ""
     last_change_at: float = field(default_factory=time.time)
 
     def can_serve(self) -> bool:
@@ -91,6 +122,9 @@ class NodeState:
             "healthy": self.healthy,
             "draining": self.draining,
             "eligible": self.can_serve(),
+            "health_reason": self.health_reason,
+            "health_epoch": self.health_epoch,
+            "probe_round": self.probe_round,
             "inflight": self.inflight,
             "rr_hits": self.rr_hits,
             "success_count": self.success_count,
@@ -98,6 +132,19 @@ class NodeState:
             "last_probe_at": self.last_probe_at,
             "last_probe_ok": self.last_probe_ok,
             "last_probe_detail": self.last_probe_detail,
+            "last_applied_probe_round": self.last_applied_probe_round,
+            "last_attempt_at": self.last_attempt_at,
+            "last_attempt_ok": self.last_attempt_ok,
+            "last_attempt_detail": self.last_attempt_detail,
+            "last_attempt_round": self.last_attempt_round,
+            "last_attempt_applied": self.last_attempt_applied,
+            "probes_started": self.probes_started,
+            "probes_applied": self.probes_applied,
+            "probes_discarded": self.probes_discarded,
+            "last_discarded_at": self.last_discarded_at,
+            "last_discarded_detail": self.last_discarded_detail,
+            "last_failure_at": self.last_failure_at,
+            "last_failure_detail": self.last_failure_detail,
         }
 
 
@@ -139,17 +186,37 @@ class Gateway:
             self.cond.notify_all()
 
     async def mark_unhealthy(self, node: NodeState, detail: str) -> None:
-        """请求失败时的即时降级；只改健康标志，不动 draining。"""
+        """请求失败时的即时降级；只改健康标志，不动 draining。
+
+        这是一次「权威健康事件」：递增 health_epoch，使所有在此刻之前发起的
+        探测结论作废。故障前发出、故障后才返回的旧探测（尤其成功探测）因此
+        无法把节点重新置为健康。
+        """
         async with self.cond:
+            node.health_epoch += 1
             node.healthy = False
-            node.last_probe_ok = False
-            node.last_probe_detail = f"请求失败降级: {detail}"
-            node.last_probe_at = time.time()
+            node.health_reason = f"请求失败: {detail}"
+            node.last_failure_at = time.time()
+            node.last_failure_detail = detail
             node.last_change_at = time.time()
 
-    async def probe_one(self, node: NodeState) -> None:
-        """对单个节点做主动探测。成功只置 healthy=True，绝不解除 draining。"""
+    async def probe_one(self, node: NodeState) -> dict:
+        """对单个节点做主动探测。
+
+        结论能否落地由两把「因果顺序」尺子决定：
+          * epoch：发起后若出现更新的权威健康事件（请求失败 / resume），丢弃。
+            典型场景是故障前发出、故障后才返回的旧成功探测。
+          * round：同节点并发/多轮探测乱序返回时，只接受轮次更新的结论；
+            典型场景是先发起的慢探测晚于后一次探测返回。
+        成功只置 healthy=True，绝不解除 draining。
+        """
         assert self.client is not None
+        async with self.cond:
+            node.probe_round += 1
+            round_id = node.probe_round
+            epoch_at_start = node.health_epoch
+            node.probes_started += 1
+
         try:
             resp = await self.client.get(
                 f"{node.base_url}/", timeout=PROBE_TIMEOUT
@@ -160,17 +227,60 @@ class Gateway:
             ok, detail = False, f"探测超时: {type(exc).__name__}"
         except httpx.RequestError as exc:
             ok, detail = False, f"探测连接错误: {type(exc).__name__}: {str(exc)[:100]}"
+        except Exception as exc:  # 探测失败不能让调度循环崩溃
+            ok, detail = False, f"探测异常: {type(exc).__name__}: {str(exc)[:100]}"
 
         async with self.cond:
-            node.healthy = ok
-            # 注意：这里刻意不修改 node.draining
-            node.last_probe_at = time.time()
-            node.last_probe_ok = ok
-            node.last_probe_detail = detail
-            node.last_change_at = time.time()
+            finished_at = time.time()
+            node.last_attempt_at = finished_at
+            node.last_attempt_ok = ok
+            node.last_attempt_detail = detail
+            node.last_attempt_round = round_id
 
-    async def probe_all(self) -> None:
-        await asyncio.gather(*(self.probe_one(n) for n in self.nodes))
+            discard_reason: Optional[str] = None
+            if epoch_at_start != node.health_epoch:
+                discard_reason = (
+                    f"探测发起后出现了更新的健康事件"
+                    f"（epoch {epoch_at_start} -> {node.health_epoch}）"
+                )
+            elif round_id <= node.last_applied_probe_round:
+                discard_reason = (
+                    f"旧轮次探测晚到（round {round_id} <= "
+                    f"已采纳 {node.last_applied_probe_round}）"
+                )
+
+            if discard_reason is not None:
+                node.last_attempt_applied = False
+                node.probes_discarded += 1
+                node.last_discarded_at = finished_at
+                node.last_discarded_detail = f"{detail}；{discard_reason}"
+            else:
+                node.last_attempt_applied = True
+                node.probes_applied += 1
+                # 采纳轮次只增不减：慢探测在途时周期探测可能已推进到更大轮次
+                node.last_applied_probe_round = max(
+                    node.last_applied_probe_round, round_id
+                )
+                node.healthy = ok
+                node.last_probe_at = finished_at
+                node.last_probe_ok = ok
+                node.last_probe_detail = detail
+                node.health_reason = f"探测结论: {detail}"
+                node.last_change_at = finished_at
+                # 注意：这里刻意不修改 node.draining
+
+            return {
+                "round": round_id,
+                "epoch": epoch_at_start,
+                "ok": ok,
+                "detail": detail,
+                "applied": node.last_attempt_applied,
+                "discard_reason": discard_reason,
+            }
+
+    async def probe_all(self) -> list[dict]:
+        results = await asyncio.gather(*(self.probe_one(n) for n in self.nodes))
+        return [{"node": n.name, **r} for n, r in zip(self.nodes, results)]
 
     async def _probe_loop(self) -> None:
         while True:
@@ -209,10 +319,12 @@ class Gateway:
         """恢复接流：先清排空并保守置为不健康，再立即探测，由探测决定能否接流。"""
         async with self.cond:
             node.draining = False
-            # 恢复不绕过故障探测：探测结论出来前一律不接流，杜绝状态窗口
+            # 恢复不绕过故障探测：探测结论出来前一律不接流，杜绝状态窗口。
+            # 同时递增 epoch，使 resume 之前发起的探测（可能是旧的成功结论）
+            # 一律作废；只有 resume 之后发起并完成的探测才有资格恢复接流。
+            node.health_epoch += 1
             node.healthy = False
-            node.last_probe_ok = None
-            node.last_probe_detail = "恢复接流，等待首次探测确认"
+            node.health_reason = "恢复接流，等待重新探测确认"
             node.last_change_at = time.time()
         await self.probe_one(node)
 
@@ -387,7 +499,14 @@ async def admin_resume(name: str):
 
 @app.post("/admin/probe", tags=["admin"])
 async def admin_probe() -> dict:
-    """手动触发一轮探测（探测不会改变任何节点的排空标志）。"""
-    await gateway.probe_all()
+    """手动触发一轮探测。
+
+    探测不会改变任何节点的排空标志。返回每个节点本轮探测的轮次、结论以及
+    是否被采纳；若结论晚于更新的健康事件或更晚轮次，会被标记 applied=false。
+    """
+    probes = await gateway.probe_all()
     async with gateway.cond:
-        return {"nodes": [n.snapshot() for n in gateway.nodes]}
+        return {
+            "probes": probes,
+            "nodes": [n.snapshot() for n in gateway.nodes],
+        }

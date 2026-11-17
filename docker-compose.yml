@@ -31,7 +31,8 @@ services:
     environment:
       UPSTREAMS: "node1=http://upstream1:8000,node2=http://upstream2:8000"
       PROBE_INTERVAL: "2"
-      PROBE_TIMEOUT: "1.5"
+      # 需要演示「慢探测」交错时，探测超时应大于 upstream 的 probe_delay
+      PROBE_TIMEOUT: "4"
       REQUEST_TIMEOUT: "15"
       DRAIN_DEFAULT_TIMEOUT: "30"
     ports:
